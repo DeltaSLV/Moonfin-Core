@@ -1228,7 +1228,7 @@ class _SearchScreenState extends State<SearchScreen>
       if (_hasGames) '${l10n.games}: ${_vm.gameResults.length}',
       '${l10n.all}: $totalCount',
       for (final group in _vm.results)
-        '${localizeSearchGroupTitle(group.title, l10n)}: ${_vm.totalFor(group) ?? '${group.items.length}${_vm.hasMore(group) ? '+' : ''}'}',
+        '${localizeSearchGroupTitle(group.title, l10n)}: ${group.items.length}${_vm.hasMore(group) ? '+' : ''}',
     ];
 
     final isMobile = PlatformDetection.useMobileUi;

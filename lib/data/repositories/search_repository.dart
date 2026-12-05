@@ -124,28 +124,27 @@ class SearchRepository {
   );
 
   /// One page of a single type group, for results beyond the first screen.
-  /// [total] is how many items match on this server, or null when the server
-  /// doesn't say. Blocked titles are dropped from the page, so a page can
-  /// come back shorter than [limit] without being the last one.
-  Future<({List<AggregatedItem> items, int? total})> searchPage(
+  /// [rawCount] is how many items the server sent before blocked titles were
+  /// dropped, so a page is the last one only when [rawCount] is under [limit].
+  ///
+  /// The server's own total is not used. With a search plugin (Meilisearch,
+  /// for one) Jellyfin only counts the candidates the plugin returned, which
+  /// is a lower bound, not the number of matches.
+  Future<({List<AggregatedItem> items, int rawCount})> searchPage(
     String query, {
     required List<String> includeItemTypes,
     String? parentId,
     required int startIndex,
     required int limit,
   }) async {
-    final page = await _searchRaw(
+    final page = await _search(
       query,
       includeItemTypes: includeItemTypes,
       parentId: parentId,
       startIndex: startIndex,
       limit: limit,
-      withTotal: true,
     );
-    return (
-      items: withoutBlockedItems(page.items),
-      total: page.total,
-    );
+    return (items: withoutBlockedItems(page), rawCount: page.length);
   }
 
   // Types a search across every library turns up that have no group, since
@@ -205,23 +204,8 @@ class SearchRepository {
     List<String>? includeItemTypes,
     List<String>? excludeItemTypes,
     String? parentId,
-    int? limit,
-  }) async => (await _searchRaw(
-    query,
-    includeItemTypes: includeItemTypes,
-    excludeItemTypes: excludeItemTypes,
-    parentId: parentId,
-    limit: limit,
-  )).items;
-
-  Future<({List<AggregatedItem> items, int? total})> _searchRaw(
-    String query, {
-    List<String>? includeItemTypes,
-    List<String>? excludeItemTypes,
-    String? parentId,
     int? startIndex,
     int? limit,
-    bool withTotal = false,
   }) async {
     final isStudioQuery = query.toLowerCase().startsWith('studio:');
     final searchTerm = isStudioQuery ? null : query;
@@ -237,20 +221,17 @@ class SearchRepository {
       recursive: true,
       fields: _searchFields,
       studios: studios,
-      enableTotalRecordCount: withTotal,
+      enableTotalRecordCount: false,
     );
 
     final items = response['Items'] as List? ?? [];
-    return (
-      items: items.map((item) {
-        final data = item as Map<String, dynamic>;
-        return AggregatedItem(
-          id: data['Id']?.toString() ?? '',
-          serverId: data['ServerId']?.toString() ?? '',
-          rawData: data,
-        );
-      }).toList(),
-      total: withTotal ? (response['TotalRecordCount'] as num?)?.toInt() : null,
-    );
+    return items.map((item) {
+      final data = item as Map<String, dynamic>;
+      return AggregatedItem(
+        id: data['Id']?.toString() ?? '',
+        serverId: data['ServerId']?.toString() ?? '',
+        rawData: data,
+      );
+    }).toList();
   }
 }

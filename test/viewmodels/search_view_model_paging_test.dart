@@ -19,7 +19,7 @@ void main() {
 
   // A server holding [total] videos that all match, answering by StartIndex
   // the way Jellyfin does.
-  const total = 300;
+  const total = 600 + 150;
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
@@ -55,15 +55,12 @@ void main() {
     ).thenAnswer((invocation) async {
       final start = invocation.namedArguments[#startIndex] as int? ?? 0;
       final limit = invocation.namedArguments[#limit] as int? ?? 24;
-      final withTotal =
-          invocation.namedArguments[#enableTotalRecordCount] == true;
       final end = (start + limit).clamp(0, total);
       return {
         'Items': [
           for (var i = start; i < end; i++)
             {'Id': 'v$i', 'Type': 'Video', 'Name': 'v$i'},
         ],
-        if (withTotal) 'TotalRecordCount': total,
       };
     });
   });
@@ -73,27 +70,30 @@ void main() {
   SearchResultGroup videos(SearchViewModel vm) =>
       vm.results.firstWhere((g) => g.itemTypes.first == 'Video');
 
-  test('a full type group pages past the first screen until it runs out', () {
+  test('a full type group pages past the first screen until a short page', () {
     fakeAsync((async) {
       final vm = SearchViewModel(SearchRepository(client), client);
 
       vm.searchImmediate('party');
       async.flushMicrotasks();
 
-      // First screen is still one screenful, but the count is known.
+      // The first screen is one screenful, with more behind it.
       expect(videos(vm).items, hasLength(24));
-      expect(vm.totalFor(videos(vm)), total);
       expect(vm.hasMore(videos(vm)), isTrue);
 
       vm.loadMore(videos(vm));
       async.flushMicrotasks();
-      expect(videos(vm).items, hasLength(120));
+      expect(videos(vm).items, hasLength(300));
       expect(videos(vm).items.first.id, 'v0');
+      // A full page might not be the last one, so it still offers more.
+      expect(vm.hasMore(videos(vm)), isTrue);
 
       vm.loadMore(videos(vm));
       async.flushMicrotasks();
-      expect(videos(vm).items, hasLength(240));
+      expect(videos(vm).items, hasLength(600));
+      expect(vm.hasMore(videos(vm)), isTrue);
 
+      // The last page is short, which is how the end shows.
       vm.loadMore(videos(vm));
       async.flushMicrotasks();
       expect(videos(vm).items, hasLength(total));
