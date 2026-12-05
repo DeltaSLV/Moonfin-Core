@@ -438,6 +438,7 @@ class SearchViewModel extends ChangeNotifier {
     if (trimmed == _query) return;
     _query = trimmed;
     _paging.clear();
+    _resultsQuery = '';
 
     _debounceTimer?.cancel();
 
@@ -470,6 +471,7 @@ class SearchViewModel extends ChangeNotifier {
     if (trimmed.isEmpty) return;
     _query = trimmed;
     _paging.clear();
+    _resultsQuery = '';
     _debounceTimer?.cancel();
     _seerrPending = false;
     _gamesPending = false;
