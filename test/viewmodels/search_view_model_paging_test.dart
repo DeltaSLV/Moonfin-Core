@@ -167,4 +167,56 @@ void main() {
       vm.dispose();
     });
   });
+
+  test('a library-scoped search pages too', () {
+    fakeAsync((async) {
+      when(
+        () => itemsApi.getItems(
+          searchTerm: any(named: 'searchTerm'),
+          enableTotalRecordCount: any(named: 'enableTotalRecordCount'),
+          parentId: 'books',
+          includeItemTypes: any(named: 'includeItemTypes'),
+          excludeItemTypes: any(named: 'excludeItemTypes'),
+          startIndex: any(named: 'startIndex'),
+          limit: any(named: 'limit'),
+          recursive: any(named: 'recursive'),
+          fields: any(named: 'fields'),
+          studios: any(named: 'studios'),
+        ),
+      ).thenAnswer((invocation) async {
+        final start = invocation.namedArguments[#startIndex] as int? ?? 0;
+        final limit = invocation.namedArguments[#limit] as int? ?? 24;
+        final types = invocation.namedArguments[#includeItemTypes] as List?;
+        if (types == null || !types.contains('Book')) return {'Items': []};
+        final end = (start + limit).clamp(0, 400);
+        return {
+          'Items': [
+            for (var i = start; i < end; i++)
+              {'Id': 'b$i', 'Type': 'Book', 'Name': 'b$i'},
+          ],
+        };
+      });
+      final vm = SearchViewModel(
+        SearchRepository(client),
+        client,
+        scopedParentId: 'books',
+      );
+      vm.searchImmediate('tale');
+      async.flushMicrotasks();
+      final books = vm.results.firstWhere((g) => g.itemTypes.first == 'Book');
+      expect(books.items, hasLength(24));
+      expect(vm.canAutoLoad(books), isTrue);
+
+      vm.loadMore(books);
+      async.flushMicrotasks();
+      vm.loadMore(
+        vm.results.firstWhere((g) => g.itemTypes.first == 'Book'),
+      );
+      async.flushMicrotasks();
+      final after = vm.results.firstWhere((g) => g.itemTypes.first == 'Book');
+      expect(after.items, hasLength(400));
+      expect(vm.hasMore(after), isFalse);
+      vm.dispose();
+    });
+  });
 }

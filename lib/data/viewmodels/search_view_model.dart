@@ -333,7 +333,6 @@ class SearchViewModel extends ChangeNotifier {
       };
       final fetched = <List<AggregatedItem>>[];
       var failedAny = false;
-      var advanced = false;
       for (final entry in pages.entries) {
         final server = paging.servers.putIfAbsent(entry.key, _ServerPaging.new);
         final page = entry.value;
@@ -343,7 +342,6 @@ class SearchViewModel extends ChangeNotifier {
         }
         server.offset += _morePageSize;
         if (page.rawCount < _morePageSize) server.exhausted = true;
-        advanced = true;
         fetched.add([
           for (final item in page.items)
             if (entry.key.isEmpty || item.serverId == entry.key)
@@ -368,18 +366,24 @@ class SearchViewModel extends ChangeNotifier {
       final all = [...current.items, ...added];
       final shown = foldsCopies && added.isNotEmpty ? foldCopies(all) : all;
 
-      // Done when every server has run out, or a page of full-size answers
-      // gave nothing new, which is how a server that can't page looks.
-      paging.failed = failedAny && !advanced;
-      if (advanced && added.isEmpty) {
+      // A failed server stops automatic loading until the next search, and
+      // never counts as run out because another server answered empty.
+      // Otherwise a group is done when every server has run out, or when
+      // answers came back but all of them were already shown, which is how a
+      // server that can't page looks. A page whose items were all blocked
+      // proves nothing, and neither does an empty list of servers.
+      paging.failed = failedAny;
+      final sawItems = fetched.any((items) => items.isNotEmpty);
+      if (!failedAny && sawItems && added.isEmpty) {
         for (final server in paging.servers.values) {
           server.exhausted = true;
         }
       }
       paging.exhausted =
-          !failedAny &&
-          paging.servers.isNotEmpty &&
-          paging.servers.values.every((server) => server.exhausted);
+          pages.isEmpty ||
+          (!failedAny &&
+              paging.servers.isNotEmpty &&
+              paging.servers.values.every((server) => server.exhausted));
 
       _results = [
         for (var i = 0; i < _results.length; i++)
@@ -504,7 +508,10 @@ class SearchViewModel extends ChangeNotifier {
                     parentId: _scopedParentId,
                     limit: _resultLimit,
                   );
-                  return group.copyWith(items: items);
+                  return group.copyWith(
+                    items: items,
+                    mayHaveMore: items.length >= _resultLimit,
+                  );
                 }),
               ),
               Future.value(const <AggregatedItem>[]),
@@ -654,8 +661,6 @@ class SearchViewModel extends ChangeNotifier {
     return (grouped, peopleFuture);
   }
 
-  /// The groups that have something to show, with [people] in the People
-  /// group.
   /// Adds late [people] to the current results, keeping any pages the other
   /// groups have loaded since. [groups] only says which groups exist.
   List<SearchResultGroup> _withPeopleKeepingPages(
@@ -672,6 +677,8 @@ class SearchViewModel extends ChangeNotifier {
         ),
   ].where((g) => g.items.isNotEmpty).toList();
 
+  /// The groups that have something to show, with [people] in the People
+  /// group.
   static List<SearchResultGroup> _withPeople(
     List<SearchResultGroup> groups,
     List<AggregatedItem> people,
