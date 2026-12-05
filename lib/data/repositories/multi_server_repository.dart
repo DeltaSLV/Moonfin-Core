@@ -1558,6 +1558,37 @@ class MultiServerRepository {
     );
   }
 
+  /// Runs [search] against every signed-in server and answers per server id,
+  /// with null for a server that failed or timed out so the caller can tell
+  /// that apart from a server with nothing to give. Throws only when every
+  /// server fails.
+  Future<Map<String, T?>> searchEachServerById<T>(
+    Future<T> Function(SearchRepository repository, String serverId) search, {
+    required String label,
+  }) async {
+    final sessions = await getLoggedInServers();
+    var failures = 0;
+    final results = await Future.wait(
+      sessions.map(
+        (session) =>
+            _withTimeout(
+              () => search(SearchRepository(session.client), session.server.id),
+              label: '$label from ${session.server.name}',
+            ).then<T?>((value) => value).catchError((Object _) {
+              failures++;
+              return null;
+            }),
+      ),
+    );
+    if (sessions.isNotEmpty && failures == sessions.length) {
+      throw StateError('MultiServer: all servers failed to load $label');
+    }
+    return {
+      for (var i = 0; i < sessions.length; i++)
+        sessions[i].server.id: results[i],
+    };
+  }
+
   Future<List<AggregatedItem>> _buildBrowsableGenresForSession(
     ServerUserSession session,
     Map<String, dynamic> response, {

@@ -33,6 +33,8 @@ void main() {
   late Map<String, _MockClient> clients;
   late Map<String, _MockItemsApi> itemsApis;
   late MultiServerRepository multiServer;
+  late List<Server> signedInServers;
+  late _MockSessionRepository sessionRepo;
 
   Future<Map<String, dynamic>> itemsSearch(_MockItemsApi api) => api.getItems(
     searchTerm: any(named: 'searchTerm'),
@@ -61,10 +63,10 @@ void main() {
     final authStore = _MockAuthStore();
     final credentials = _MockCredentialStore();
     final factory = _MockClientFactory();
-    final session = _MockSessionRepository();
+    final session = sessionRepo = _MockSessionRepository();
     clients = {};
     itemsApis = {};
-    final servers = <Server>[];
+    final servers = signedInServers = <Server>[];
     for (final id in ['a', 'b']) {
       final client = _MockClient();
       final itemsApi = _MockItemsApi();
@@ -215,5 +217,59 @@ void main() {
 
     verifyNever(() => itemsSearch(itemsApis['b']!));
     expect(vm.serverNameFor(vm.results.single.items.single), isNull);
+  });
+
+  test('a server that signs out mid-paging stops counting as having more', () async {
+    Future<Map<String, dynamic>> itemsSearchFrom(_MockItemsApi api) =>
+        api.getItems(
+          searchTerm: any(named: 'searchTerm'),
+          enableTotalRecordCount: any(named: 'enableTotalRecordCount'),
+          parentId: any(named: 'parentId'),
+          includeItemTypes: any(named: 'includeItemTypes'),
+          excludeItemTypes: any(named: 'excludeItemTypes'),
+          startIndex: any(named: 'startIndex'),
+          limit: any(named: 'limit'),
+          recursive: any(named: 'recursive'),
+          fields: any(named: 'fields'),
+          studios: any(named: 'studios'),
+        );
+    // Server a never runs out. Server b has 30 movies.
+    Map<String, dynamic> pageOf(String prefix, int total, Invocation call) {
+      final start = call.namedArguments[#startIndex] as int? ?? 0;
+      final limit = call.namedArguments[#limit] as int? ?? 24;
+      final end = (start + limit).clamp(0, total);
+      return {
+        'Items': [
+          for (var i = start; i < end; i++)
+            {'Id': '$prefix$i', 'Type': 'Movie', 'Name': '$prefix$i'},
+        ],
+      };
+    }
+
+    when(() => itemsSearchFrom(itemsApis['a']!))
+        .thenAnswer((call) async => pageOf('a', 100000, call));
+    when(() => itemsSearchFrom(itemsApis['b']!))
+        .thenAnswer((call) async => pageOf('b', 30, call));
+
+    final vm = await search(across: multiServer);
+    final group = vm.results.single;
+    expect(vm.hasMore(group), isTrue);
+
+    vm.loadMore(group);
+    while (vm.results.single.items.length <= group.items.length) {
+      await pumpEventQueue();
+    }
+    expect(vm.hasMore(vm.results.single), isTrue);
+
+    // Server a goes away while it still had more.
+    signedInServers.removeWhere((server) => server.id == 'a');
+    when(() => sessionRepo.accountSelectionGeneration).thenReturn(1);
+    var after = vm.results.single;
+    vm.loadMore(after);
+    await pumpEventQueue();
+    after = vm.results.single;
+    // The next answer comes back with nothing new, and the grid stops asking.
+    expect(vm.hasMore(after), isFalse);
+    expect(vm.canAutoLoad(after), isFalse);
   });
 }

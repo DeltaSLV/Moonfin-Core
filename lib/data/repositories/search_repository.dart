@@ -123,6 +123,35 @@ class SearchRepository {
     ),
   );
 
+  /// One page of a single type group, for results beyond the first screen.
+  /// [rawCount] is how many items the server sent before blocked titles were
+  /// dropped, so a page is the last one only when [rawCount] is under [limit].
+  ///
+  /// The server's own total is not used. With a search plugin (Meilisearch,
+  /// for one) Jellyfin only counts the candidates the plugin returned, which
+  /// is a lower bound, not the number of matches.
+  Future<({List<AggregatedItem> items, int rawCount})> searchPage(
+    String query, {
+    required List<String> includeItemTypes,
+    String? parentId,
+    required int startIndex,
+    required int limit,
+  }) async {
+    // Plex answers a search from its hubs, which have no start index, so
+    // every page would be the first one again.
+    if (_client.serverType != ServerType.jellyfin) {
+      return (items: const <AggregatedItem>[], rawCount: 0);
+    }
+    final page = await _search(
+      query,
+      includeItemTypes: includeItemTypes,
+      parentId: parentId,
+      startIndex: startIndex,
+      limit: limit,
+    );
+    return (items: withoutBlockedItems(page), rawCount: page.length);
+  }
+
   // Types a search across every library turns up that have no group, since
   // people and channels come from their own requests.
   static const _ungroupedTypes = [
@@ -147,16 +176,32 @@ class SearchRepository {
     List<List<String>> groups, {
     required int perGroup,
     required int limit,
+  }) async => withoutBlockedItems(
+    await searchGroupsUnfiltered(
+      query,
+      groups,
+      perGroup: perGroup,
+      limit: limit,
+    ),
+  );
+
+  /// [searchGroups] before blocked titles are dropped, for a caller that
+  /// needs to know whether a group came back full.
+  Future<List<AggregatedItem>> searchGroupsUnfiltered(
+    String query,
+    List<List<String>> groups, {
+    required int perGroup,
+    required int limit,
   }) async {
     if (_client.serverType != ServerType.jellyfin) {
-      return search(query, limit: limit);
+      return _search(query, limit: limit);
     }
     final page = await _search(
       query,
       excludeItemTypes: _ungroupedTypes,
       limit: limit,
     );
-    if (page.length < limit) return withoutBlockedItems(page);
+    if (page.length < limit) return page;
     final refills = await Future.wait([
       for (final group in groups)
         if (!group.contains('Program') &&
@@ -168,11 +213,11 @@ class SearchRepository {
           ).catchError((Object _) => <AggregatedItem>[]),
     ]);
     final seen = {for (final item in page) item.id};
-    return withoutBlockedItems([
+    return [
       ...page,
       for (final item in refills.expand((items) => items))
         if (seen.add(item.id)) item,
-    ]);
+    ];
   }
 
   Future<List<AggregatedItem>> _search(
@@ -180,6 +225,7 @@ class SearchRepository {
     List<String>? includeItemTypes,
     List<String>? excludeItemTypes,
     String? parentId,
+    int? startIndex,
     int? limit,
   }) async {
     final isStudioQuery = query.toLowerCase().startsWith('studio:');
@@ -191,6 +237,7 @@ class SearchRepository {
       parentId: parentId,
       includeItemTypes: includeItemTypes,
       excludeItemTypes: excludeItemTypes,
+      startIndex: startIndex,
       limit: limit ?? 24,
       recursive: true,
       fields: _searchFields,
