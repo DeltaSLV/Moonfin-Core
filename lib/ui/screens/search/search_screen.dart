@@ -1228,7 +1228,7 @@ class _SearchScreenState extends State<SearchScreen>
       if (_hasGames) '${l10n.games}: ${_vm.gameResults.length}',
       '${l10n.all}: $totalCount',
       for (final group in _vm.results)
-        '${localizeSearchGroupTitle(group.title, l10n)}: ${group.items.length}',
+        '${localizeSearchGroupTitle(group.title, l10n)}: ${_vm.totalFor(group) ?? '${group.items.length}${_vm.hasMore(group) ? '+' : ''}'}',
     ];
 
     final isMobile = PlatformDetection.useMobileUi;
@@ -1519,6 +1519,11 @@ class _SearchScreenState extends State<SearchScreen>
           key: _allRowKey(r),
           title: localizeSearchGroupTitle(group.title, l10n),
           rowHeight: cardWidth / ar + 56,
+          // Groups past their first screen open on their own tab, which
+          // keeps loading as it scrolls.
+          onSeeAll: _vm.hasMore(group)
+              ? () => _selectTab(_leadingTabCount + 1 + g)
+              : null,
           children: [
             for (var c = 0; c < group.items.length; c++)
               _buildAllItemCard(
@@ -1869,7 +1874,15 @@ class _SearchScreenState extends State<SearchScreen>
     Color focusColor,
     bool cardFocusExpansion,
   ) {
-    final item = _vm.results[_groupIndex(_selectedTab)].items[index];
+    final group = _vm.results[_groupIndex(_selectedTab)];
+    final item = group.items[index];
+    // Near the end of what is loaded, ask for the next page. The view model
+    // ignores the request while one is running or when nothing is left.
+    if (index >= count - columns * 3 && _vm.hasMore(group)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _vm.loadMore(group);
+      });
+    }
     final ar = MediaCard.aspectRatioForType(item.type);
     return _resultItemCard(
       item: item,

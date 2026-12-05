@@ -98,6 +98,16 @@ class SmartSearchResults {
 
 enum SearchState { idle, loading, ready, error }
 
+/// Where a type group stands once its results run past the first screen.
+class _GroupPaging {
+  // Items already taken from each server for this group.
+  int offset = 0;
+  bool loading = false;
+  bool exhausted = false;
+  int? total;
+  int? largestServerTotal;
+}
+
 class SearchViewModel extends ChangeNotifier {
   final SearchRepository _searchRepository;
   final MediaServerClient _client;
@@ -175,6 +185,9 @@ class SearchViewModel extends ChangeNotifier {
   static const _debounceMs = 600;
   static const _resultLimit = 24;
   static const _globalFetchLimit = 240;
+  // How many items of one type each server hands back per request once a
+  // type tab is scrolled past the first screen of results.
+  static const _morePageSize = 120;
   // Some servers answer a people search far slower than everything else, so
   // the rest of the results only wait a moment for it and it's dropped if it
   // takes too long.
@@ -228,6 +241,142 @@ class SearchViewModel extends ChangeNotifier {
         itemTypes: const ['Folder', 'CollectionFolder', 'UserView'],
       ),
     ];
+  }
+
+  // Types whose results run past the first screen, keyed by the group's
+  // first item type. Reset by every new search.
+  final Map<String, _GroupPaging> _paging = {};
+
+  /// How many items of [group] match across the servers, once known. Null
+  /// while the group shows everything it found or the count isn't in yet.
+  int? totalFor(SearchResultGroup group) =>
+      _paging[group.itemTypes.first]?.total;
+
+  /// True when [group] has more matches than it shows. Groups that came back
+  /// with fewer than a screenful are complete.
+  bool hasMore(SearchResultGroup group) {
+    if (group.itemTypes.contains('Person') ||
+        group.itemTypes.contains('LiveTvChannel')) {
+      return false;
+    }
+    final paging = _paging[group.itemTypes.first];
+    if (paging == null) return group.items.length >= _resultLimit;
+    return !paging.exhausted;
+  }
+
+  bool isLoadingMore(SearchResultGroup group) =>
+      _paging[group.itemTypes.first]?.loading ?? false;
+
+  /// Fills in how many items each full group matches, so tabs can say
+  /// "Videos: 2,322" instead of stopping at one screenful.
+  Future<void> _loadGroupTotals(int run, String query) async {
+    for (final group in _results) {
+      if (run != _searchRun || query != _query) return;
+      if (!hasMore(group)) continue;
+      final key = group.itemTypes.first;
+      final paging = _paging.putIfAbsent(key, _GroupPaging.new);
+      if (paging.total != null) continue;
+      try {
+        final totals = <int>[];
+        await _searchEachServer((repository) async {
+          final page = await repository.searchPage(
+            query,
+            includeItemTypes: group.itemTypes,
+            parentId: _scopedParentId,
+            startIndex: 0,
+            limit: 1,
+          );
+          final total = page.total;
+          if (total != null) totals.add(total);
+          return const <AggregatedItem>[];
+        }, label: 'search total');
+        if (run != _searchRun || query != _query) return;
+        if (totals.isNotEmpty) {
+          paging.total = totals.fold<int>(0, (sum, t) => sum + t);
+          paging.largestServerTotal = totals.fold<int>(0, max);
+          // Everything is already on screen when the count matches it.
+          paging.exhausted = paging.largestServerTotal! <= group.items.length;
+          notifyListeners();
+        }
+      } catch (_) {
+        // The count is a nicety, so a failure leaves the tab as it was.
+      }
+    }
+  }
+
+  /// Loads the next page of [group] from every server and appends it. The
+  /// first call replaces the group's first screen with a fresh page from the
+  /// start, so every later page continues in the same order.
+  Future<void> loadMore(SearchResultGroup group) async {
+    if (!hasMore(group)) return;
+    final key = group.itemTypes.first;
+    final paging = _paging.putIfAbsent(key, _GroupPaging.new);
+    if (paging.loading) return;
+    final run = _searchRun;
+    final query = _query;
+    final start = paging.offset;
+    paging.loading = true;
+    notifyListeners();
+    try {
+      final totals = <int>[];
+      var received = 0;
+      final perServer = await _searchEachServer((repository) async {
+        final page = await repository.searchPage(
+          query,
+          includeItemTypes: group.itemTypes,
+          parentId: _scopedParentId,
+          startIndex: start,
+          limit: _morePageSize,
+        );
+        final total = page.total;
+        if (total != null) totals.add(total);
+        received += page.items.length;
+        return page.items;
+      }, label: 'search more');
+      if (run != _searchRun || query != _query) return;
+
+      final index = _results.indexWhere((g) => g.itemTypes.first == key);
+      if (index < 0) return;
+      final current = _results[index];
+      final fetched = _interleave(perServer);
+      final merged = <AggregatedItem>[];
+      final seen = <String>{};
+      // The first page starts over from the top of the server's ranking, and
+      // later pages go on after what is already shown.
+      for (final item in [
+        if (start > 0) ...current.items,
+        ...fetched,
+      ]) {
+        if (seen.add('${item.serverId}/${item.id}')) merged.add(item);
+      }
+      final foldsCopies =
+          _serverNames.isNotEmpty &&
+          GetIt.instance.isRegistered<UserPreferences>() &&
+          GetIt.instance<UserPreferences>().effectiveMergeLibrariesByType;
+      final shown = foldsCopies ? foldCopies(merged) : merged;
+
+      paging.offset = start + _morePageSize;
+      if (totals.isNotEmpty) {
+        paging.total = totals.fold<int>(0, (sum, t) => sum + t);
+        paging.largestServerTotal = totals.fold<int>(0, max);
+      }
+      // Done when no server has anything past this page. A page can come
+      // back short of the page size only because blocked titles were dropped,
+      // so the server's own total decides when it knows it.
+      paging.exhausted = paging.largestServerTotal != null
+          ? paging.offset >= paging.largestServerTotal!
+          : received == 0;
+
+      _results = [
+        for (var i = 0; i < _results.length; i++)
+          if (i == index) current.copyWith(items: shown) else _results[i],
+      ];
+    } catch (_) {
+      // Leave the group as it is. Reaching the end of the list asks again.
+    } finally {
+      paging.loading = false;
+      if (run == _searchRun) notifyListeners();
+    }
   }
 
   void searchDebounced(String query) {
@@ -333,6 +482,7 @@ class SearchViewModel extends ChangeNotifier {
 
       if (run != _searchRun || query != _query) return;
 
+      _paging.clear();
       _results = _withPeople(groups, people ?? const []);
       _seerrResults = seerr ?? const [];
       _seerrPending = seerr == null;
@@ -343,6 +493,7 @@ class SearchViewModel extends ChangeNotifier {
         _smartQuery = query;
       }
       _state = SearchState.ready;
+      unawaited(_loadGroupTotals(run, query));
       if (smart == null) {
         unawaited(
           smartFuture.then((found) {

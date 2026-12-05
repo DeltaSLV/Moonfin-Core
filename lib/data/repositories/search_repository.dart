@@ -123,6 +123,31 @@ class SearchRepository {
     ),
   );
 
+  /// One page of a single type group, for results beyond the first screen.
+  /// [total] is how many items match on this server, or null when the server
+  /// doesn't say. Blocked titles are dropped from the page, so a page can
+  /// come back shorter than [limit] without being the last one.
+  Future<({List<AggregatedItem> items, int? total})> searchPage(
+    String query, {
+    required List<String> includeItemTypes,
+    String? parentId,
+    required int startIndex,
+    required int limit,
+  }) async {
+    final page = await _searchRaw(
+      query,
+      includeItemTypes: includeItemTypes,
+      parentId: parentId,
+      startIndex: startIndex,
+      limit: limit,
+      withTotal: true,
+    );
+    return (
+      items: withoutBlockedItems(page.items),
+      total: page.total,
+    );
+  }
+
   // Types a search across every library turns up that have no group, since
   // people and channels come from their own requests.
   static const _ungroupedTypes = [
@@ -181,6 +206,22 @@ class SearchRepository {
     List<String>? excludeItemTypes,
     String? parentId,
     int? limit,
+  }) async => (await _searchRaw(
+    query,
+    includeItemTypes: includeItemTypes,
+    excludeItemTypes: excludeItemTypes,
+    parentId: parentId,
+    limit: limit,
+  )).items;
+
+  Future<({List<AggregatedItem> items, int? total})> _searchRaw(
+    String query, {
+    List<String>? includeItemTypes,
+    List<String>? excludeItemTypes,
+    String? parentId,
+    int? startIndex,
+    int? limit,
+    bool withTotal = false,
   }) async {
     final isStudioQuery = query.toLowerCase().startsWith('studio:');
     final searchTerm = isStudioQuery ? null : query;
@@ -191,21 +232,25 @@ class SearchRepository {
       parentId: parentId,
       includeItemTypes: includeItemTypes,
       excludeItemTypes: excludeItemTypes,
+      startIndex: startIndex,
       limit: limit ?? 24,
       recursive: true,
       fields: _searchFields,
       studios: studios,
-      enableTotalRecordCount: false,
+      enableTotalRecordCount: withTotal,
     );
 
     final items = response['Items'] as List? ?? [];
-    return items.map((item) {
-      final data = item as Map<String, dynamic>;
-      return AggregatedItem(
-        id: data['Id']?.toString() ?? '',
-        serverId: data['ServerId']?.toString() ?? '',
-        rawData: data,
-      );
-    }).toList();
+    return (
+      items: items.map((item) {
+        final data = item as Map<String, dynamic>;
+        return AggregatedItem(
+          id: data['Id']?.toString() ?? '',
+          serverId: data['ServerId']?.toString() ?? '',
+          rawData: data,
+        );
+      }).toList(),
+      total: withTotal ? (response['TotalRecordCount'] as num?)?.toInt() : null,
+    );
   }
 }
