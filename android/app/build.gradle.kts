@@ -71,8 +71,15 @@ android {
             versionCode = flutter.versionCode
             versionName = flutter.versionName
             ndk { abiFilters += abis }
+            // MOONFIN_TEST_APP_NAME names a side-by-side build, e.g.
+            // "Moonfin (DeltaSLV)" under MOONFIN_TEST_ID_SUFFIX=.deltaslv.
             manifestPlaceholders["appName"] =
-                if (testIdSuffix.isEmpty()) baseAppName else "$baseAppName Test"
+                if (testIdSuffix.isEmpty()) {
+                    baseAppName
+                } else {
+                    System.getenv("MOONFIN_TEST_APP_NAME").orEmpty()
+                        .ifEmpty { "$baseAppName Test" }
+                }
         }
         create("mobile-beta") {
             dimension = "device"
