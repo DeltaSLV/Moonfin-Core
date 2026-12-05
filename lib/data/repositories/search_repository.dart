@@ -137,6 +137,11 @@ class SearchRepository {
     required int startIndex,
     required int limit,
   }) async {
+    // Plex answers a search from its hubs, which have no start index, so
+    // every page would be the first one again.
+    if (_client.serverType != ServerType.jellyfin) {
+      return (items: const <AggregatedItem>[], rawCount: 0);
+    }
     final page = await _search(
       query,
       includeItemTypes: includeItemTypes,

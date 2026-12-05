@@ -107,4 +107,64 @@ void main() {
       vm.dispose();
     });
   });
+
+  test('the first screen stays put and pages are added after it', () {
+    fakeAsync((async) {
+      final vm = SearchViewModel(SearchRepository(client), client);
+      vm.searchImmediate('party');
+      async.flushMicrotasks();
+      final first = [for (final i in videos(vm).items) i.id];
+
+      vm.loadMore(videos(vm));
+      async.flushMicrotasks();
+      final ids = [for (final i in videos(vm).items) i.id];
+      expect(ids.take(first.length).toList(), first);
+      expect(ids.toSet(), hasLength(ids.length));
+      vm.dispose();
+    });
+  });
+
+  test('a failing page stops the grid asking instead of looping', () {
+    fakeAsync((async) {
+      final vm = SearchViewModel(SearchRepository(client), client);
+      vm.searchImmediate('party');
+      async.flushMicrotasks();
+      expect(vm.canAutoLoad(videos(vm)), isTrue);
+
+      when(
+        () => itemsApi.getItems(
+          searchTerm: any(named: 'searchTerm'),
+          enableTotalRecordCount: any(named: 'enableTotalRecordCount'),
+          parentId: any(named: 'parentId'),
+          includeItemTypes: any(named: 'includeItemTypes'),
+          excludeItemTypes: any(named: 'excludeItemTypes'),
+          startIndex: any(named: 'startIndex'),
+          limit: any(named: 'limit'),
+          recursive: any(named: 'recursive'),
+          fields: any(named: 'fields'),
+          studios: any(named: 'studios'),
+        ),
+      ).thenThrow(Exception('offline'));
+      vm.loadMore(videos(vm));
+      async.flushMicrotasks();
+
+      expect(videos(vm).items, hasLength(24));
+      expect(vm.canAutoLoad(videos(vm)), isFalse);
+      vm.dispose();
+    });
+  });
+
+  test('no paging is offered while a newer search is still running', () {
+    fakeAsync((async) {
+      final vm = SearchViewModel(SearchRepository(client), client);
+      vm.searchImmediate('party');
+      async.flushMicrotasks();
+      final old = videos(vm);
+      expect(vm.hasMore(old), isTrue);
+
+      vm.searchDebounced('party time');
+      expect(vm.hasMore(old), isFalse);
+      vm.dispose();
+    });
+  });
 }

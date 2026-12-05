@@ -25,14 +25,24 @@ class SearchResultGroup {
   final List<String> itemTypes;
   final List<AggregatedItem> items;
 
+  /// True when the first screen came back full, so more may be behind it.
+  /// Decided before blocked titles and merged copies were dropped.
+  final bool mayHaveMore;
+
   const SearchResultGroup({
     required this.title,
     required this.itemTypes,
     this.items = const [],
+    this.mayHaveMore = false,
   });
 
-  SearchResultGroup copyWith({List<AggregatedItem>? items}) =>
-      SearchResultGroup(title: title, itemTypes: itemTypes, items: items ?? this.items);
+  SearchResultGroup copyWith({List<AggregatedItem>? items, bool? mayHaveMore}) =>
+      SearchResultGroup(
+        title: title,
+        itemTypes: itemTypes,
+        items: items ?? this.items,
+        mayHaveMore: mayHaveMore ?? this.mayHaveMore,
+      );
 }
 
 /// A single retro game that matched the query. Games live behind the Moonbase
@@ -100,9 +110,16 @@ enum SearchState { idle, loading, ready, error }
 
 /// Where a type group stands once its results run past the first screen.
 class _GroupPaging {
-  // Items already taken from each server for this group.
-  int offset = 0;
+  final Map<String, _ServerPaging> servers = {};
   bool loading = false;
+  bool exhausted = false;
+  // Every server failed on the last page, so the grid stops asking.
+  bool failed = false;
+}
+
+class _ServerPaging {
+  // Items already taken from this server for the group.
+  int offset = 0;
   bool exhausted = false;
 }
 
@@ -244,96 +261,174 @@ class SearchViewModel extends ChangeNotifier {
   }
 
   // Types whose results run past the first screen, keyed by the group's
-  // first item type. Reset by every new search.
+  // first item type. Cleared whenever a search starts, so a page can never be
+  // added to the results of a different search.
   final Map<String, _GroupPaging> _paging = {};
+
+  // The query the current results answer. Paging is off while a newer search
+  // is still running, so no page is fetched for one query and added to the
+  // results of another.
+  String _resultsQuery = '';
+
+  /// How many cards the All view shows per type. Further results load into
+  /// the type's own tab.
+  static const previewLimit = _resultLimit;
+
+  static bool _pageable(SearchResultGroup group) =>
+      !group.itemTypes.any(_unpageableTypes.contains);
+
+  // People and channels come from their own requests, and Jellyfin only
+  // finds Live TV programs when no type is named, so none of them can be
+  // asked for a page of their own.
+  static const _unpageableTypes = {
+    'Person',
+    'LiveTvChannel',
+    'TvChannel',
+    'Program',
+  };
 
   /// True when [group] may have more matches than it shows. A group that came
   /// back with fewer than a screenful is complete, and one that has been paged
-  /// to the end says so once a server answers with a short page.
+  /// to the end says so once every server answers with a short page.
   bool hasMore(SearchResultGroup group) {
-    if (group.itemTypes.contains('Person') ||
-        group.itemTypes.contains('LiveTvChannel')) {
-      return false;
-    }
+    if (!_pageable(group) || _resultsQuery != _query) return false;
     final paging = _paging[group.itemTypes.first];
-    if (paging == null) return group.items.length >= _resultLimit;
+    if (paging == null) return group.mayHaveMore;
     return !paging.exhausted;
   }
 
-  bool isLoadingMore(SearchResultGroup group) =>
-      _paging[group.itemTypes.first]?.loading ?? false;
+  /// True when the grid may ask for the next page by itself. A page that
+  /// failed waits for a new search instead of being retried on every frame.
+  bool canAutoLoad(SearchResultGroup group) =>
+      hasMore(group) && !(_paging[group.itemTypes.first]?.failed ?? false);
 
-  /// Loads the next page of [group] from every server and appends it. The
-  /// first call replaces the group's first screen with a fresh page from the
-  /// start, so every later page continues in the same order.
+  /// Loads the next page of [group] from every server that has more and
+  /// appends the new items after what is already shown, so the first screen
+  /// never changes under the cursor. Each server keeps its own place, so one
+  /// that fails is asked for the same page again.
   ///
-  /// The server's total isn't used to know when to stop: with a search plugin
+  /// A server's total isn't used to know when to stop: with a search plugin
   /// installed Jellyfin only counts what the plugin returned. A server that
-  /// sends fewer items than asked for has run out.
+  /// sends fewer items than asked for has run out, and a page that adds
+  /// nothing new ends the group.
   Future<void> loadMore(SearchResultGroup group) async {
-    if (!hasMore(group)) return;
+    if (!canAutoLoad(group)) return;
     final key = group.itemTypes.first;
     final paging = _paging.putIfAbsent(key, _GroupPaging.new);
     if (paging.loading) return;
     final run = _searchRun;
     final query = _query;
-    final start = paging.offset;
     paging.loading = true;
     notifyListeners();
     try {
-      var anyServerFull = false;
-      final perServer = await _searchEachServer((repository) async {
-        final page = await repository.searchPage(
-          query,
-          includeItemTypes: group.itemTypes,
-          parentId: _scopedParentId,
-          startIndex: start,
-          limit: _morePageSize,
-        );
-        if (page.rawCount >= _morePageSize) anyServerFull = true;
-        return page.items;
-      }, label: 'search more');
+      final pages = await _pageEachServer(query, group, paging);
       if (run != _searchRun || query != _query) return;
+      if (!identical(_paging[key], paging)) return;
 
       final index = _results.indexWhere((g) => g.itemTypes.first == key);
       if (index < 0) return;
       final current = _results[index];
-      final fetched = _interleave(perServer);
-      final merged = <AggregatedItem>[];
-      final seen = <String>{};
-      // The first page starts over from the top of the server's ranking, and
-      // later pages go on after what is already shown.
-      for (final item in [
-        if (start > 0) ...current.items,
-        ...fetched,
-      ]) {
-        if (seen.add('${item.serverId}/${item.id}')) merged.add(item);
+      final seen = {
+        for (final item in current.items) '${item.serverId}/${item.id}',
+      };
+      final fetched = <List<AggregatedItem>>[];
+      var failedAny = false;
+      var advanced = false;
+      for (final entry in pages.entries) {
+        final server = paging.servers.putIfAbsent(entry.key, _ServerPaging.new);
+        final page = entry.value;
+        if (page == null) {
+          failedAny = true;
+          continue;
+        }
+        server.offset += _morePageSize;
+        if (page.rawCount < _morePageSize) server.exhausted = true;
+        advanced = true;
+        fetched.add([
+          for (final item in page.items)
+            if (entry.key.isEmpty || item.serverId == entry.key)
+              item
+            else
+              AggregatedItem(
+                id: item.id,
+                serverId: entry.key,
+                rawData: item.rawData,
+              ),
+        ]);
       }
+
+      final added = <AggregatedItem>[
+        for (final item in _interleave(fetched))
+          if (seen.add('${item.serverId}/${item.id}')) item,
+      ];
       final foldsCopies =
           _serverNames.isNotEmpty &&
           GetIt.instance.isRegistered<UserPreferences>() &&
           GetIt.instance<UserPreferences>().effectiveMergeLibrariesByType;
-      final shown = foldsCopies ? foldCopies(merged) : merged;
+      final all = [...current.items, ...added];
+      final shown = foldsCopies && added.isNotEmpty ? foldCopies(all) : all;
 
-      paging.offset = start + _morePageSize;
-      paging.exhausted = !anyServerFull;
+      // Done when every server has run out, or a page of full-size answers
+      // gave nothing new, which is how a server that can't page looks.
+      paging.failed = failedAny && !advanced;
+      if (advanced && added.isEmpty) {
+        for (final server in paging.servers.values) {
+          server.exhausted = true;
+        }
+      }
+      paging.exhausted =
+          !failedAny &&
+          paging.servers.isNotEmpty &&
+          paging.servers.values.every((server) => server.exhausted);
 
       _results = [
         for (var i = 0; i < _results.length; i++)
           if (i == index) current.copyWith(items: shown) else _results[i],
       ];
     } catch (_) {
-      // Leave the group as it is. Reaching the end of the list asks again.
+      // Every server failed. Wait for a new search rather than asking again
+      // on every frame.
+      paging.failed = true;
     } finally {
       paging.loading = false;
       if (run == _searchRun) notifyListeners();
     }
   }
 
+  /// One page of [group] from every server still holding more, by server id
+  /// ('' when only one server is signed in). Null marks a server that failed.
+  Future<Map<String, ({List<AggregatedItem> items, int rawCount})?>>
+  _pageEachServer(String query, SearchResultGroup group, _GroupPaging paging) {
+    Future<({List<AggregatedItem> items, int rawCount})> page(
+      SearchRepository repository,
+      String serverId,
+    ) async {
+      final server = paging.servers[serverId];
+      if (server != null && server.exhausted) {
+        return (items: const <AggregatedItem>[], rawCount: 0);
+      }
+      return repository.searchPage(
+        query,
+        includeItemTypes: group.itemTypes,
+        parentId: _scopedParentId,
+        startIndex: server?.offset ?? 0,
+        limit: _morePageSize,
+      );
+    }
+
+    final multiServer = _multiServerRepository;
+    if (multiServer == null) {
+      return page(_searchRepository, '').then((result) => {'': result});
+    }
+    return multiServer.searchEachServerById(page, label: 'search more');
+  }
+
+
   void searchDebounced(String query) {
     final trimmed = query.trim();
     if (trimmed == _query) return;
     _query = trimmed;
+    _paging.clear();
 
     _debounceTimer?.cancel();
 
@@ -365,6 +460,7 @@ class SearchViewModel extends ChangeNotifier {
     final trimmed = query.trim();
     if (trimmed.isEmpty) return;
     _query = trimmed;
+    _paging.clear();
     _debounceTimer?.cancel();
     _seerrPending = false;
     _gamesPending = false;
@@ -434,6 +530,7 @@ class SearchViewModel extends ChangeNotifier {
       if (run != _searchRun || query != _query) return;
 
       _paging.clear();
+      _resultsQuery = query;
       _results = _withPeople(groups, people ?? const []);
       _seerrResults = seerr ?? const [];
       _seerrPending = seerr == null;
@@ -477,7 +574,7 @@ class SearchViewModel extends ChangeNotifier {
         unawaited(
           peopleFuture.then((found) {
             if (found.isEmpty || run != _searchRun || query != _query) return;
-            _results = _withPeople(groups, found);
+            _results = _withPeopleKeepingPages(groups, found);
             notifyListeners();
           }),
         );
@@ -546,7 +643,12 @@ class SearchViewModel extends ChangeNotifier {
       ]);
       // With merged libraries a title several servers hold is one result.
       final shown = foldsCopies ? foldCopies(matched) : matched;
-      grouped.add(group.copyWith(items: shown.take(_resultLimit).toList()));
+      grouped.add(
+        group.copyWith(
+          items: shown.take(_resultLimit).toList(),
+          mayHaveMore: matched.length >= _resultLimit,
+        ),
+      );
     }
 
     return (grouped, peopleFuture);
@@ -554,6 +656,22 @@ class SearchViewModel extends ChangeNotifier {
 
   /// The groups that have something to show, with [people] in the People
   /// group.
+  /// Adds late [people] to the current results, keeping any pages the other
+  /// groups have loaded since. [groups] only says which groups exist.
+  List<SearchResultGroup> _withPeopleKeepingPages(
+    List<SearchResultGroup> groups,
+    List<AggregatedItem> people,
+  ) => [
+    for (final group in groups)
+      if (group.itemTypes.contains('Person'))
+        group.copyWith(items: people.take(_resultLimit).toList())
+      else
+        _results.firstWhere(
+          (current) => current.itemTypes.first == group.itemTypes.first,
+          orElse: () => group,
+        ),
+  ].where((g) => g.items.isNotEmpty).toList();
+
   static List<SearchResultGroup> _withPeople(
     List<SearchResultGroup> groups,
     List<AggregatedItem> people,

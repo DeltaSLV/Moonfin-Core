@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:custom_tv_text_field/custom_tv_text_field.dart';
 import 'package:flutter/material.dart';
@@ -1422,6 +1423,22 @@ class _SearchScreenState extends State<SearchScreen>
     return KeyEventResult.ignored;
   }
 
+  // The All view shows one screenful per type, however many a tab has loaded.
+  int _allRowCount(SearchResultGroup group) =>
+      min(group.items.length, SearchViewModel.previewLimit);
+
+  bool _loadMoreQueued = false;
+
+  /// Asks for the next page once per frame, however many cells ask.
+  void _scheduleLoadMore(SearchResultGroup group) {
+    if (_loadMoreQueued) return;
+    _loadMoreQueued = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _loadMoreQueued = false;
+      if (mounted) _vm.loadMore(group);
+    });
+  }
+
   Widget _buildAllRows(double horizontalPadding) {
     final prefs = _userPreferences;
     final focusColor = Color(prefs.get(UserPreferences.focusColor).colorValue);
@@ -1446,7 +1463,7 @@ class _SearchScreenState extends State<SearchScreen>
     final rowLens = <int>[
       if (smartItems.isNotEmpty) smartItems.length,
       if (smartSeerr.isNotEmpty) smartSeerr.length,
-      for (final g in groups) g.items.length,
+      for (final g in groups) _allRowCount(g),
       if (hasSeerr) _vm.seerrResults.length,
       if (hasGames) _vm.gameResults.length,
     ];
@@ -1519,13 +1536,8 @@ class _SearchScreenState extends State<SearchScreen>
           key: _allRowKey(r),
           title: localizeSearchGroupTitle(group.title, l10n),
           rowHeight: cardWidth / ar + 56,
-          // Groups past their first screen open on their own tab, which
-          // keeps loading as it scrolls.
-          onSeeAll: _vm.hasMore(group)
-              ? () => _selectTab(_leadingTabCount + 1 + g)
-              : null,
           children: [
-            for (var c = 0; c < group.items.length; c++)
+            for (var c = 0; c < _allRowCount(group); c++)
               _buildAllItemCard(
                 r,
                 g,
@@ -1878,10 +1890,8 @@ class _SearchScreenState extends State<SearchScreen>
     final item = group.items[index];
     // Near the end of what is loaded, ask for the next page. The view model
     // ignores the request while one is running or when nothing is left.
-    if (index >= count - columns * 3 && _vm.hasMore(group)) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _vm.loadMore(group);
-      });
+    if (index >= count - columns * 3 && _vm.canAutoLoad(group)) {
+      _scheduleLoadMore(group);
     }
     final ar = MediaCard.aspectRatioForType(item.type);
     return _resultItemCard(
