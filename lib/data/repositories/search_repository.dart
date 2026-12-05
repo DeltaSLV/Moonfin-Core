@@ -176,16 +176,32 @@ class SearchRepository {
     List<List<String>> groups, {
     required int perGroup,
     required int limit,
+  }) async => withoutBlockedItems(
+    await searchGroupsUnfiltered(
+      query,
+      groups,
+      perGroup: perGroup,
+      limit: limit,
+    ),
+  );
+
+  /// [searchGroups] before blocked titles are dropped, for a caller that
+  /// needs to know whether a group came back full.
+  Future<List<AggregatedItem>> searchGroupsUnfiltered(
+    String query,
+    List<List<String>> groups, {
+    required int perGroup,
+    required int limit,
   }) async {
     if (_client.serverType != ServerType.jellyfin) {
-      return search(query, limit: limit);
+      return _search(query, limit: limit);
     }
     final page = await _search(
       query,
       excludeItemTypes: _ungroupedTypes,
       limit: limit,
     );
-    if (page.length < limit) return withoutBlockedItems(page);
+    if (page.length < limit) return page;
     final refills = await Future.wait([
       for (final group in groups)
         if (!group.contains('Program') &&
@@ -197,11 +213,11 @@ class SearchRepository {
           ).catchError((Object _) => <AggregatedItem>[]),
     ]);
     final seen = {for (final item in page) item.id};
-    return withoutBlockedItems([
+    return [
       ...page,
       for (final item in refills.expand((items) => items))
         if (seen.add(item.id)) item,
-    ]);
+    ];
   }
 
   Future<List<AggregatedItem>> _search(

@@ -219,4 +219,56 @@ void main() {
       vm.dispose();
     });
   });
+
+  test('blocked titles in a full first page do not hide the later pages', () async {
+    await GetIt.instance<UserPreferences>().set(
+      UserPreferences.blockedParentalRatings,
+      'R',
+    );
+    addTearDown(() async {
+      await GetIt.instance<UserPreferences>().set(
+        UserPreferences.blockedParentalRatings,
+        '',
+      );
+    });
+    when(
+      () => itemsApi.getItems(
+        searchTerm: any(named: 'searchTerm'),
+        enableTotalRecordCount: any(named: 'enableTotalRecordCount'),
+        parentId: any(named: 'parentId'),
+        includeItemTypes: any(named: 'includeItemTypes'),
+        excludeItemTypes: any(named: 'excludeItemTypes'),
+        startIndex: any(named: 'startIndex'),
+        limit: any(named: 'limit'),
+        recursive: any(named: 'recursive'),
+        fields: any(named: 'fields'),
+        studios: any(named: 'studios'),
+      ),
+    ).thenAnswer((invocation) async {
+      final start = invocation.namedArguments[#startIndex] as int? ?? 0;
+      final limit = invocation.namedArguments[#limit] as int? ?? 24;
+      final end = (start + limit).clamp(0, total);
+      return {
+        'Items': [
+          for (var i = start; i < end; i++)
+            {
+              'Id': 'v$i',
+              'Type': 'Video',
+              'Name': 'v$i',
+              // Only the first few are fit to show.
+              'OfficialRating': i < 5 ? 'G' : 'R',
+            },
+        ],
+      };
+    });
+    final vm = SearchViewModel(SearchRepository(client), client);
+    addTearDown(vm.dispose);
+    vm.searchImmediate('party');
+    while (vm.state == SearchState.loading) {
+      await pumpEventQueue();
+    }
+    final group = videos(vm);
+    expect(group.items, hasLength(5));
+    expect(vm.hasMore(group), isTrue);
+  });
 }

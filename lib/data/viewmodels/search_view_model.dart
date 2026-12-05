@@ -333,6 +333,11 @@ class SearchViewModel extends ChangeNotifier {
       };
       final fetched = <List<AggregatedItem>>[];
       var failedAny = false;
+      // A server that was being paged and is no longer answering (signed
+      // out, say) has nothing more to give.
+      for (final entry in paging.servers.entries) {
+        if (!pages.containsKey(entry.key)) entry.value.exhausted = true;
+      }
       for (final entry in pages.entries) {
         final server = paging.servers.putIfAbsent(entry.key, _ServerPaging.new);
         final page = entry.value;
@@ -614,18 +619,29 @@ class SearchViewModel extends ChangeNotifier {
       label: 'people search',
     ).then(_interleave).catchError((_) => <AggregatedItem>[]);
     final channelsFuture = _channelMatches(query);
+    // How many of each type came back before blocked titles were dropped,
+    // since a full page is what says another one may exist.
+    final rawTypeCounts = <String, int>{};
     final perServerItems = await _searchEachServer(
-      (repository) => repository.searchGroups(
-        query,
-        [
-          for (final group in activeGroups)
-            if (!group.itemTypes.contains('Person') &&
-                !group.itemTypes.contains('LiveTvChannel'))
-              group.itemTypes,
-        ],
-        perGroup: _resultLimit,
-        limit: _globalFetchLimit,
-      ),
+      (repository) async {
+        final raw = await repository.searchGroupsUnfiltered(
+          query,
+          [
+            for (final group in activeGroups)
+              if (!group.itemTypes.contains('Person') &&
+                  !group.itemTypes.contains('LiveTvChannel'))
+                group.itemTypes,
+          ],
+          perGroup: _resultLimit,
+          limit: _globalFetchLimit,
+        );
+        for (final item in raw) {
+          final type = item.type;
+          if (type == null) continue;
+          rawTypeCounts.update(type, (n) => n + 1, ifAbsent: () => 1);
+        }
+        return withoutBlockedItems(raw);
+      },
       label: 'search',
     );
     final channels = await channelsFuture;
@@ -653,7 +669,12 @@ class SearchViewModel extends ChangeNotifier {
       grouped.add(
         group.copyWith(
           items: shown.take(_resultLimit).toList(),
-          mayHaveMore: matched.length >= _resultLimit,
+          mayHaveMore:
+              group.itemTypes.fold<int>(
+                0,
+                (sum, type) => sum + (rawTypeCounts[type] ?? 0),
+              ) >=
+              _resultLimit,
         ),
       );
     }
